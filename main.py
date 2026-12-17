@@ -22,11 +22,13 @@ shaped like the brief's (dense, chains, grids, sparse, zero-weight):
   entries are packed the same way, ``distance << 13 | node``, so heap
   comparisons are single-integer compares and stale entries are
   recognised by comparing against the settled distance array.
-- When every road in a map is at most 5 long (detected with a C-speed
-  ``max`` over the adjacency lists, which stops at the first long road),
-  Dial's bucket algorithm replaces the heap: distances are small
-  integers, so buckets indexed by distance settle nodes in order with
-  no heap operations at all.  This is the zero-length-roads shape.
+- When every road in a map is at most 5 long, Dial's bucket algorithm
+  replaces the heap: distances are small integers, so buckets indexed
+  by distance settle nodes in order with no heap operations at all.
+  This is the zero-length-roads shape.  The flag is tracked while the
+  roads are built (one compare per road) instead of rescanning every
+  adjacency list with ``max`` afterwards, which cost a Python-level
+  loop over all nodes plus a second pass over the roads.
 - ``gc.disable()``: the run allocates many short-lived lists and tuples
   but creates no reference cycles, so cyclic collection is pure cost.
 - ``_heapq`` is imported directly instead of ``heapq``: it is the same
@@ -63,7 +65,7 @@ def parse_ints(data):
         from _json import make_scanner
         scan = make_scanner(_ScanCtx())
         text = data.strip().translate(bytes.maketrans(b" \n", b",,"))
-        return scan("[" + text.decode() + "]", 0)[0]
+        return scan("[" + text.decode("ascii") + "]", 0)[0]
     except Exception:
         return list(map(int, data.split()))
 
@@ -82,16 +84,22 @@ def solve(data):
         pos += s
         adj = [[] for _ in range(n)]
         end = pos + 3 * m
+        small = True
         while pos < end:
-            adj[nums[pos]].append((nums[pos + 2] << 13) | nums[pos + 1])
+            w = nums[pos + 2]
+            adj[nums[pos]].append((w << 13) | nums[pos + 1])
+            if w > 5:
+                small = False
             pos += 3
-        small = not any(max(a) > 49151 for a in adj if a)
         cnt, tot = run_packed(adj, n, hubs, small)
         out.append(f"{cnt} {tot}")
     return "\n".join(out) + "\n"
 
 
 def run_packed(adj, n, hubs, small):
+    # A repeated hub would settle (and count) twice; s <= 10, so
+    # deduping here is nearly free and keeps the count honest.
+    hubs = list(dict.fromkeys(hubs))
     dist = [INF] * n
     cnt = 0
     tot = 0

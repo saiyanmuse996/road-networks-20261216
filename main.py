@@ -9,17 +9,19 @@ the distance array is needed.
 Speed choices, all measured against plainer variants on synthetic maps
 shaped like the brief's (dense, chains, grids, sparse, zero-weight):
 
-- The whole input is split once and converted with ``map(int, ...)``;
-  edges are pulled three at a time straight out of that iterator with
-  ``zip`` over an ``islice``, so no list of every integer is built.
-- Roads live in per-node adjacency lists.  On small maps each road is a
-  ``(weight, target)`` tuple, which unpacks faster than bit surgery; on
-  large maps each road is one packed integer ``weight << 13 | target``
-  (targets are below 5000 < 8192), which builds cheaper and keeps the
-  lists dense.  Heap entries are packed the same way,
-  ``distance << 13 | node``, so heap comparisons are single-integer
-  compares and stale entries are recognised by comparing against the
-  settled distance array.
+- The brief's input is plain integers separated by one space or LF,
+  so turning separators into commas lets the C JSON scanner
+  (``_json.make_scanner``, imported directly to skip compiling the
+  ``json`` package) read the whole input as one array of ints, about
+  twice as fast as ``map(int, data.split())`` on the practice set.
+  Anything that does not fit that shape falls back to the split parse.
+- Roads live in per-node adjacency lists, each road one packed
+  integer ``weight << 13 | target`` (targets are below 5000 < 8192),
+  which builds cheaper than a tuple and keeps the lists dense; this
+  measured faster than tuple roads at every map size tried.  Heap
+  entries are packed the same way, ``distance << 13 | node``, so heap
+  comparisons are single-integer compares and stale entries are
+  recognised by comparing against the settled distance array.
 - When every road in a map is at most 5 long (detected with a C-speed
   ``max`` over the adjacency lists, which stops at the first long road),
   Dial's bucket algorithm replaces the heap: distances are small
@@ -35,7 +37,6 @@ shaped like the brief's (dense, chains, grids, sparse, zero-weight):
 import gc
 import os
 import sys
-from itertools import islice
 
 try:
     from _heapq import heapify, heappop, heappush
@@ -47,86 +48,47 @@ gc.disable()
 INF = 1 << 62
 
 
+class _ScanCtx:
+    object_hook = None
+    object_pairs_hook = None
+    parse_float = float
+    parse_int = int
+    parse_constant = float
+    strict = True
+    memo = {}
+
+
+def parse_ints(data):
+    try:
+        from _json import make_scanner
+        scan = make_scanner(_ScanCtx())
+        text = data.strip().translate(bytes.maketrans(b" \n", b",,"))
+        return scan("[" + text.decode() + "]", 0)[0]
+    except Exception:
+        return list(map(int, data.split()))
+
+
 def solve(data):
     """Return one 'reachable sum' line per map in the input bytes."""
-    it = map(int, data.split())
+    nums = parse_ints(data)
+    pos = 1
     out = []
-    for _ in range(next(it)):
-        n = next(it)
-        m = next(it)
-        s = next(it)
-        hubs = [next(it) for _ in range(s)]
+    for _ in range(nums[0]):
+        n = nums[pos]
+        m = nums[pos + 1]
+        s = nums[pos + 2]
+        pos += 3
+        hubs = nums[pos:pos + s]
+        pos += s
         adj = [[] for _ in range(n)]
-        edges = islice(it, 3 * m)
-        if n < 2000:
-            for u, v, w in zip(edges, edges, edges):
-                adj[u].append((w, v))
-            small = not any(max(a)[0] > 5 for a in adj if a)
-            cnt, tot = run_tuple(adj, n, hubs, small)
-        else:
-            for u, v, w in zip(edges, edges, edges):
-                adj[u].append((w << 13) | v)
-            small = not any(max(a) > 49151 for a in adj if a)
-            cnt, tot = run_packed(adj, n, hubs, small)
+        end = pos + 3 * m
+        while pos < end:
+            adj[nums[pos]].append((nums[pos + 2] << 13) | nums[pos + 1])
+            pos += 3
+        small = not any(max(a) > 49151 for a in adj if a)
+        cnt, tot = run_packed(adj, n, hubs, small)
         out.append(f"{cnt} {tot}")
     return "\n".join(out) + "\n"
-
-
-def run_tuple(adj, n, hubs, small):
-    dist = [INF] * n
-    cnt = 0
-    tot = 0
-    if small:
-        buckets = [[]]
-        for h in hubs:
-            dist[h] = 0
-            buckets[0].append(h)
-        cur = 0
-        while cnt < n:
-            while cur < len(buckets) and not buckets[cur]:
-                cur += 1
-            if cur == len(buckets):
-                break
-            bucket = buckets[cur]
-            while bucket:
-                u = bucket.pop()
-                if dist[u] != cur:
-                    continue
-                cnt += 1
-                tot += cur
-                for w, v in adj[u]:
-                    nd = cur + w
-                    if nd < dist[v]:
-                        dist[v] = nd
-                        if nd >= len(buckets):
-                            buckets.extend(
-                                [[] for _ in range(nd - len(buckets) + 1)]
-                            )
-                        buckets[nd].append(v)
-            cur += 1
-        return cnt, tot
-    heap = hubs[:]
-    for h in hubs:
-        dist[h] = 0
-    heapify(heap)
-    push = heappush
-    pop = heappop
-    while heap:
-        code = pop(heap)
-        d = code >> 13
-        u = code & 8191
-        if d != dist[u]:
-            continue
-        cnt += 1
-        tot += d
-        if cnt == n:
-            break
-        for w, v in adj[u]:
-            nd = d + w
-            if nd < dist[v]:
-                dist[v] = nd
-                push(heap, (nd << 13) | v)
-    return cnt, tot
 
 
 def run_packed(adj, n, hubs, small):
